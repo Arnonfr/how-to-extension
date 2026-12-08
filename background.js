@@ -48,18 +48,20 @@ async function getSession() {
   return current;
 }
 
-async function signIn() {
+async function signIn(provider = 'google') {
+  if (provider !== 'google' && provider !== 'apple') throw new Error('Unsupported sign-in provider.');
+  const label = provider === 'apple' ? 'Apple' : 'Google';
   const { data, error } = await sb.auth.signInWithOAuth({
-    provider: 'google',
+    provider,
     options: { redirectTo: chrome.identity.getRedirectURL(), skipBrowserRedirect: true },
   });
-  if (error || !data?.url) throw new Error('Could not start Google sign-in. Try again.');
+  if (error || !data?.url) throw new Error(`Could not start ${label} sign-in. Try again.`);
   const finalUrl = await chrome.identity.launchWebAuthFlow({ url: data.url, interactive: true });
   if (!finalUrl) throw new Error('Sign-in was cancelled.');
   const params = new URLSearchParams(new URL(finalUrl).hash.slice(1));
   const accessToken = params.get('access_token');
   const refreshToken = params.get('refresh_token');
-  if (!accessToken || !refreshToken) throw new Error('Google sign-in did not finish. Try again.');
+  if (!accessToken || !refreshToken) throw new Error(`${label} sign-in did not finish. Try again.`);
   const { data: session, error: sessionError } = await sb.auth.setSession({
     access_token: accessToken,
     refresh_token: refreshToken,
@@ -282,7 +284,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     case 'getState':
       return respond(stateForPage(message.url));
     case 'signIn':
-      return respond(signIn().then((user) => ({ email: user.email ?? null })));
+      return respond(signIn(message.provider).then((user) => ({ email: user.email ?? null })));
     case 'signOut':
       return respond(sb.auth.signOut({ scope: 'local' }).then(() => ({ email: null })));
     case 'save':
