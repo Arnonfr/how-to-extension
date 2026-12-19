@@ -72,19 +72,16 @@ async function signIn(provider = 'google') {
 
 // The same import call the native app makes: the server holds the Gemini key
 // and enforces its current free-tier quota. No paid fallback is used.
-async function importRecipe(url, videoId, pageText) {
+async function importRecipe(url, videoId, token) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 75000);
   let response;
   try {
     response = await fetch(`${API_BASE}/api/import`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       signal: controller.signal,
-      body: JSON.stringify(pageText
-        ? { mode: 'text', lang: 'original', text: pageText, sourceUrl: url }
-        : videoId
-        ? { mode: 'video', lang: 'original', videoId }
+      body: JSON.stringify(videoId ? { mode: 'video', lang: 'original', videoId }
         : { mode: 'url', lang: 'original', url }),
     });
   } catch {
@@ -121,38 +118,22 @@ async function alreadySaved(userId, url, videoId) {
   if (error) throw new Error('Could not check your recipes. Try again.');
   if (!data) return null;
   const recipes = data.map((row) => row.recipe).filter(Boolean);
-  if (videoId) return recipes.find((recipe) => recipe.videoId === videoId) ?? null;
-  return recipes.find((recipe) => recipe.source?.url === url) ?? null;
+  return recipes.find((recipe) => (videoId && recipe.videoId === videoId) || validPageUrl(recipe.source?.url)?.href === url) ?? null;
 }
 
-// Reads the open page's text in the user's own browser. Sites behind bot
-// protection (Cloudflare walls) answer the server's fetch with a challenge,
-// but the recipe is right here in the tab, so a text import still works.
-async function extractPageText(tabId, expectedUrl) {
-  if (!tabId) return '';
-  try {
-    const current = await chrome.tabs.get(tabId);
-    if (current.url !== expectedUrl) return '';
-    const [result] = await chrome.scripting.executeScript({
-      target: { tabId },
-      func: () => {
-        const root = document.querySelector('article, main, [itemtype*="Recipe"]') || document.body;
-        return (document.title + '\n\n' + (root?.innerText || '')).replace(/\n{3,}/g, '\n\n').trim().slice(0, 15000);
-      },
-    });
-    return typeof result?.result === 'string' ? result.result : '';
-  } catch {
-    return '';
-  }
-}
-
-// Server-side page reading failures the tab fallback can recover from.
-function isPageFetchError(message) {
-  return /could not be opened|No recipe text could be read|blocks automatic recipe reading|No recipe steps were found/i.test(message || '');
-}
-
+// Use the same safe source-link normalization as the app. Never read the
+// active tab to work around a source that refused the normal importer.
 function validPageUrl(value) {
-  try { const url = new URL(value); return /^https?:$/.test(url.protocol) ? url : null; } catch { return null; }
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.username || url.password || !url.hostname.includes('.') || /^[\d.]+$/.test(url.hostname)) return null;
+    const videoId = youtubeId(url);
+    if (videoId) return new URL(`https://www.youtube.com/watch?v=${videoId}`);
+    if (/(^|\.)instagram\.com$/i.test(url.hostname)) url.pathname = url.pathname.replace(/^\/[^/]+\/(reel|reels|p|tv)\//i, '/$1/');
+    url.hash = '';
+    for (const key of [...url.searchParams.keys()]) if (/^utm_/i.test(key) || ['fbclid','igsh','igshid'].includes(key)) url.searchParams.delete(key);
+    return url.href.length <= 1000 ? url : null;
+  } catch { return null; }
 }
 
 const savesInFlight = new Map();
@@ -165,7 +146,7 @@ async function stateForPage(url) {
   const key = `${session.user.id}:${parsed.href}`;
   const pending = savesInFlight.get(key);
   if (pending) {
-    try { const result = await pending; return { email, ...result }; }
+    try { return { email, saved: await alreadySaved(session.user.id, parsed.href, youtubeId(parsed)) }; }
     catch (cause) { return { email, error: cause.message }; }
   }
   try { return { email, saved: await alreadySaved(session.user.id, parsed.href, youtubeId(parsed)) }; }
@@ -179,27 +160,45 @@ async function saveOnce(url, tabId) {
   if (!session?.user) return { error: 'auth' };
   const key = `${session.user.id}:${parsed.href}`;
   if (savesInFlight.has(key)) return savesInFlight.get(key);
-  const pending = save(parsed.href, tabId).finally(() => savesInFlight.delete(key));
+  const pending = save(parsed.href, tabId, session).finally(() => savesInFlight.delete(key));
   savesInFlight.set(key, pending);
   return pending;
 }
 
-async function save(url, tabId) {
-  const session = await getSession();
-  if (!session?.user) return { error: 'auth' };
+async function save(url, tabId, session) {
+  const userId = session.user.id;
   const videoId = youtubeId(new URL(url));
-  const existing = await alreadySaved(session.user.id, url, videoId);
-  if (existing) return { saved: existing, duplicate: true };
-  let recipe;
+  const existing = await alreadySaved(userId, url, videoId);
+  if (existing && !existing.linkOnly) return { saved: existing, duplicate: true };
+  const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(url))),
+    (byte) => byte.toString(16).padStart(2, '0')).join('');
+  const host = new URL(url).hostname;
+  const draft = { id: `link:${hash}`, title: host, source: { name: host, url }, videoId: null, chapters: [], linkOnly: true };
+  if ((await getSession())?.user.id !== userId) return { error: 'auth' };
+  if (!existing) await upsertRecipe(userId, draft);
+  const saved = await alreadySaved(userId, url, videoId);
+  if (!saved) throw new Error('Could not confirm the saved link.');
+  if (!saved.linkOnly) return { saved, duplicate: true };
+  if (tabId) await showToast(tabId, saved, false);
   try {
-    recipe = await importRecipe(url, videoId);
-  } catch (cause) {
-    const pageText = !videoId && isPageFetchError(cause?.message) ? await extractPageText(tabId, url) : '';
-    if (pageText.length < 500) throw cause;
-    recipe = await importRecipe(url, null, pageText);
-  }
-  await upsertRecipe(session.user.id, recipe);
-  return { saved: recipe };
+    if ((await getSession())?.user.id !== userId) return { error: 'auth' };
+    const extracted = await importRecipe(url, videoId, session.access_token);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if ((await getSession())?.user.id !== userId) return { error: 'auth' };
+      const {data, error} = await sb.from('saved_recipes').select('recipe').eq('user_id', userId).eq('recipe_id', saved.id).maybeSingle();
+      if (error) throw error;
+      if (!data) return { error: 'The saved link was removed.' };
+      if (!data.recipe.linkOnly) return { saved: data.recipe, duplicate: true };
+      const recipe = { ...extracted, id: saved.id, source: data.recipe.source, tags: data.recipe.tags };
+      delete recipe.linkOnly;
+      const result = await sb.from('saved_recipes').update({recipe}).eq('user_id', userId)
+        .eq('recipe_id', saved.id).eq('recipe', JSON.stringify(data.recipe)).select('recipe').maybeSingle();
+      if (result.error) throw result.error;
+      if (result.data) return { saved: recipe };
+    }
+  } catch { /* Keep the durable link when extraction or the upgrade fails. */ }
+  if ((await getSession())?.user.id !== userId) return { error: 'auth' };
+  return { saved, extractionFailed: true };
 }
 
 // Replace the stored recipe (used by tag edits). Upsert without
@@ -244,12 +243,19 @@ async function showToast(tabId, recipe, duplicate) {
 async function openRecipe(recipeId) {
   const session = await getSession();
   if (!session?.user) return { error: 'auth' };
-  if (typeof recipeId !== 'string' || !/^[\w-]{1,24}$/.test(recipeId)) {
+  if (typeof recipeId !== 'string' || !/^(?:[\w-]{1,24}|link:[a-f0-9]{64})$/.test(recipeId)) {
     throw new Error('This recipe cannot be opened. Save it again.');
   }
   const { data, error } = await sb.from('saved_recipes').select('recipe')
     .eq('user_id', session.user.id).eq('recipe_id', recipeId).maybeSingle();
   if (error || data?.recipe?.id !== recipeId) throw new Error('Could not find this recipe. Try saving it again.');
+  // Stable link rows are private to the extension session. Don't stage them
+  // in a browser-wide local cache that a different web account could adopt.
+  if (recipeId.startsWith('link:')) {
+    if ((await getSession())?.user.id !== session.user.id) return { error: 'auth' };
+    await chrome.tabs.create({ url: `${API_BASE}/recipe/${encodeURIComponent(recipeId)}` });
+    return { opened: true };
+  }
   const tab = await chrome.tabs.create({ url: `${API_BASE}/import.html`, active: false });
   try {
     await new Promise((resolve, reject) => {

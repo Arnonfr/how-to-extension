@@ -62,7 +62,7 @@
 
     const label = document.createElement('span');
     label.style.cssText = `flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: 'Cookit Sans', sans-serif;`;
-    label.textContent = duplicate ? 'Already in your cookbook' : 'Saved to Cookit';
+    label.textContent = recipe.linkOnly ? 'Link saved to Cookit' : duplicate ? 'Already in your cookbook' : 'Saved to Cookit';
 
     const tagButton = document.createElement('button');
     tagButton.title = 'Manage tags';
